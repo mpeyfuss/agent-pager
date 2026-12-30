@@ -146,6 +146,8 @@ pub fn from_payload(agent: Agent, v: &Value) -> Option<Event> {
 
     let (kind, body) = match (agent, name) {
         (Agent::Claude, "Notification") => {
+            // Even in auto mode, Claude sends permission_prompt for a prompt
+            // that has been waiting for a human response.
             let kind = match str_at(v, "notification_type").as_deref() {
                 Some("permission_prompt") => Kind::Approval,
                 Some("agent_needs_input" | "elicitation_dialog" | "elicitation_url_dialog") => {
@@ -159,7 +161,12 @@ pub fn from_payload(agent: Agent, v: &Value) -> Option<Event> {
             (Kind::Finished, str_at(v, "last_assistant_message"))
         }
         (Agent::Claude, "StopFailure") => (Kind::Error, error_text(v)),
-        (Agent::Codex, "PermissionRequest") => (Kind::Approval, codex_permission_text(v)),
+        (Agent::Codex, "PermissionRequest") => {
+            if codex_automatic_review(v) {
+                return None;
+            }
+            (Kind::Approval, codex_permission_text(v))
+        }
 
         // The OpenCode plugin (opencode/agent-pager.ts) pre-normalizes
         // its events into this small shape.
@@ -237,6 +244,43 @@ fn error_text(v: &Value) -> Option<String> {
     None
 }
 
+// PermissionRequest fires before Codex routes the request to a reviewer.
+// The desktop app can select auto-review per turn without setting config.toml.
+fn codex_automatic_review(v: &Value) -> bool {
+    if let Some(reviewer) = v.get("approvals_reviewer").and_then(Value::as_str) {
+        return reviewer == "auto_review";
+    }
+    if matches!(
+        v.get("permission_mode").and_then(Value::as_str),
+        Some("dontAsk" | "bypassPermissions")
+    ) {
+        return true;
+    }
+    let Some(turn) = v["turn_id"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(path) = v["transcript_path"].as_str() else {
+        return false;
+    };
+    // The transcript format can change. Only suppress with positive evidence
+    // for this turn, and avoid parsing unrelated messages and tool results.
+    let Some(tail) = transcript_tail(path, 4 * 1024 * 1024) else {
+        return false;
+    };
+    for line in tail.lines().rev() {
+        if !line.contains("\"turn_context\"") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry["type"] == "turn_context" && entry["payload"]["turn_id"] == turn {
+            return entry["payload"]["approvals_reviewer"] == "auto_review";
+        }
+    }
+    false
+}
+
 fn codex_permission_text(v: &Value) -> Option<String> {
     let tool = str_at(v, "tool_name");
     let input = v.get("tool_input");
@@ -303,8 +347,8 @@ fn agy_permission_text(tool_call: &Value) -> Option<String> {
     }
 }
 
-/// Read the last assistant reply from an Antigravity `transcript.jsonl` file.
-fn last_transcript_message(path: &str) -> Option<String> {
+/// Read a bounded suffix of a JSONL transcript, discarding a partial first line.
+fn transcript_tail(path: &str, limit: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let expanded = if let Some(rest) = path.strip_prefix("~/") {
@@ -313,21 +357,27 @@ fn last_transcript_message(path: &str) -> Option<String> {
         std::path::PathBuf::from(path)
     };
     let mut f = std::fs::File::open(expanded).ok()?;
-    const TAIL_BYTES: u64 = 128 * 1024;
     let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = len.saturating_sub(limit + 1);
     if start > 0 {
         f.seek(SeekFrom::Start(start)).ok()?;
     }
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.lines();
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.take(len - start).read_to_end(&mut buf).ok()?;
     if start > 0 {
-        // The tail slice may start mid-line.
-        lines.next();
+        let newline = buf.iter().position(|&b| b == b'\n')?;
+        buf.drain(..=newline);
     }
-    for line in lines.rev() {
+    Some(
+        String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+/// Read the last assistant reply from an Antigravity `transcript.jsonl` file.
+fn last_transcript_message(path: &str) -> Option<String> {
+    let text = transcript_tail(path, 128 * 1024)?;
+    for line in text.lines().rev() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -414,6 +464,18 @@ mod tests {
     }
 
     #[test]
+    fn claude_auto_mode_keeps_pending_prompts_only() {
+        let mut hook = json!({"hook_event_name":"PermissionRequest","permission_mode":"auto"});
+        assert!(from_payload(Agent::Claude, &hook).is_none());
+        hook["hook_event_name"] = json!("Notification");
+        hook["notification_type"] = json!("permission_prompt");
+        assert_eq!(
+            from_payload(Agent::Claude, &hook).unwrap().kind,
+            Kind::Approval
+        );
+    }
+
+    #[test]
     fn claude_idle_prompt_is_ignored() {
         assert!(from_payload(
             Agent::Claude,
@@ -456,6 +518,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev.body, "shell: git push");
+    }
+
+    #[test]
+    fn codex_only_silences_automatic_approvals() {
+        let mut hook = json!({"hook_event_name":"PermissionRequest"});
+        for mode in ["default", "acceptEdits", "plan"] {
+            hook["permission_mode"] = json!(mode);
+            assert_eq!(
+                from_payload(Agent::Codex, &hook).unwrap().kind,
+                Kind::Approval
+            );
+        }
+        for mode in ["dontAsk", "bypassPermissions"] {
+            hook["permission_mode"] = json!(mode);
+            assert!(from_payload(Agent::Codex, &hook).is_none());
+        }
+        hook["permission_mode"] = json!("default");
+        hook["approvals_reviewer"] = json!("auto_review");
+        assert!(from_payload(Agent::Codex, &hook).is_none());
+        hook["hook_event_name"] = json!("Stop");
+        assert_eq!(
+            from_payload(Agent::Codex, &hook).unwrap().kind,
+            Kind::Finished
+        );
+    }
+
+    #[test]
+    fn codex_review_is_scoped_to_the_requesting_turn() {
+        let path =
+            std::env::temp_dir().join(format!("agent-pager-codex-{}.jsonl", std::process::id()));
+        let transcript = r#"
+            {"type":"turn_context","payload":{"turn_id":"one","approvals_reviewer":"user"}}
+            {"type":"turn_context","payload":{"turn_id":"two","approvals_reviewer":"auto_review"}}
+            {"type":"event_msg","payload":{"turn_id":"one","approvals_reviewer":"auto_review"}}
+            {"type":"turn_context","payload":"#;
+        std::fs::write(&path, transcript).unwrap();
+        let mut hook = json!({
+            "hook_event_name":"PermissionRequest", "permission_mode":"default",
+            "transcript_path":path, "turn_id":"two"
+        });
+        assert!(from_payload(Agent::Codex, &hook).is_none());
+        hook["approvals_reviewer"] = json!("user");
+        assert!(from_payload(Agent::Codex, &hook).is_some());
+        hook.as_object_mut().unwrap().remove("approvals_reviewer");
+        for turn in ["one", "missing", ""] {
+            hook["turn_id"] = json!(turn);
+            assert!(from_payload(Agent::Codex, &hook).is_some());
+        }
+        std::fs::remove_file(path).unwrap();
+        hook["turn_id"] = json!("two");
+        assert!(from_payload(Agent::Codex, &hook).is_some());
     }
 
     #[test]

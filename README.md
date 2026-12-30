@@ -11,6 +11,16 @@ No daemon and no third-party code. Each agent's hook runs `agent-pager hook <age
 - On click, macOS relaunches the app with no args. It reads the stored cwd and focus app, then runs `open -b <bundle> <git root>`.
 - The focus app is detected from the agent's environment (`__CFBundleIdentifier` or `TERM_PROGRAM`). It defaults to VS Code.
 
+### Approval alerts
+
+Codex can fire `PermissionRequest` before [auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review) handles a request.
+Agent Pager skips alerts for `auto_review`, `dontAsk` and `bypassPermissions`.
+When the hook omits the reviewer, it checks the last 4 MiB of the local transcript for the matching turn.
+If the reviewer is unknown, the alert still goes through. A turn-wide reviewer can miss per-tool overrides.
+
+Claude Code sends a [permission notification](https://code.claude.com/docs/en/hooks#notification) after a prompt has waited about six seconds.
+Agent Pager keeps these alerts because Claude can still need your approval in auto mode.
+
 ## Install
 
 ```sh
